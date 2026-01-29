@@ -4,63 +4,17 @@ from html import escape as html_escape
 
 from tokeninfo import token_card
 
-NUM_EMOJI = {
-    1: "1️⃣", 2: "2️⃣", 3: "3️⃣", 4: "4️⃣", 5: "5️⃣",
-    6: "6️⃣", 7: "7️⃣", 8: "8️⃣", 9: "9️⃣", 10: "🔟",
-}
-
-def fmt_usd(x: float) -> str:
+def fmt_change(x: float) -> str:
     try:
         x = float(x)
     except Exception:
         x = 0.0
-    if x >= 1_000_000_000:
-        return f"${x/1_000_000_000:.2f}B"
-    if x >= 1_000_000:
-        return f"${x/1_000_000:.2f}M"
-    if x >= 1_000:
-        return f"${x/1_000:.2f}K"
-    return f"${x:,.2f}"
+    # show sign like +2% / -6%
+    sign = "+" if x > 0 else ""
+    return f"{sign}{x:.0f}%"
 
-def fmt_time_left(end_at: int) -> str:
-    s = max(0, end_at - int(time.time()))
-    h = s // 3600
-    m = (s % 3600) // 60
-    return f"{h}h {m}m"
-
-def build_token_line(rank: int, token_addr: str, end_at: int, trending_url: str, info_cache: dict, tonapi_key: str):
-    if token_addr not in info_cache:
-        info_cache[token_addr] = token_card(token_addr, tonapi_key)
-    info = info_cache[token_addr]
-
-    num = NUM_EMOJI.get(rank, f"{rank}.")
-    name = html_escape(info.get("name", "Unknown") or "Unknown")
-    sym = html_escape(info.get("symbol", "???") or "???")
-
-    price = float(info.get("price", 0) or 0)
-    liq = float(info.get("liquidity", 0) or 0)
-    vol = float(info.get("volume24h", 0) or 0)
-    mc = float(info.get("fdv", 0) or 0)
-
-    chart = info.get("pairUrl", "") or ""
-    pool = chart
-
-    links = []
-    if chart:
-        links.append(f"<a href='{chart}'>Chart</a>")
-    links.append(f"<a href='{trending_url}'>Trending</a>")
-    if pool:
-        links.append(f"<a href='{pool}'>Pool</a>")
-    link_row = " | ".join(links)
-
-    return (
-        f"{num} <b>{name}</b> ({sym})\n"
-        f"💰 <b>${price:,.6f}</b>   💦 <b>{fmt_usd(liq)}</b>   📊 <b>{fmt_usd(vol)}</b>\n"
-        f"🏷 MC: <b>{fmt_usd(mc)}</b>   ⏳ <b>{fmt_time_left(end_at)}</b>\n"
-        f"{link_row}"
-    )
-
-def sort_by_volume(items: List[Dict[str, Any]], info_cache: dict, tonapi_key: str) -> List[Dict[str, Any]]:
+def _pick_sorted(items: List[Dict[str, Any]], info_cache: dict, tonapi_key: str, limit: int) -> List[Dict[str, Any]]:
+    """Sort by 24h volume (desc) using tokeninfo cache; return up to limit."""
     scored: List[Tuple[float, Dict[str, Any]]] = []
     for it in items:
         token = it["token_input"]
@@ -69,27 +23,25 @@ def sort_by_volume(items: List[Dict[str, Any]], info_cache: dict, tonapi_key: st
         vol = float(info_cache[token].get("volume24h", 0) or 0)
         scored.append((vol, it))
     scored.sort(key=lambda x: x[0], reverse=True)
-    return [x[1] for x in scored]
+    return [x[1] for x in scored[:limit]]
 
-def build_group(title: str, items: List[Dict[str, Any]], max_rank: int, trending_url: str, tonapi_key: str):
-    lines = [f"🏆 <b>{title}</b>"]
-    if not items:
-        lines.append("— Empty")
-        return "\n".join(lines)
+def _badge(rank: int) -> str:
+    # approximate the red/gray/green number blocks from your reference screenshot
+    if rank <= 3:
+        return "🟥"
+    if rank <= 10:
+        return "⬛️"
+    return "🟩"
 
-    info_cache = {}
-    items = sort_by_volume(items, info_cache, tonapi_key)
+def _line(rank: int, token_addr: str, info_cache: dict, tonapi_key: str) -> str:
+    if token_addr not in info_cache:
+        info_cache[token_addr] = token_card(token_addr, tonapi_key)
+    info = info_cache[token_addr]
 
-    r = 1
-    for it in items:
-        if r > max_rank:
-            break
-        token = it["token_input"]
-        end_at = it["end_at"]
-        lines.append("")
-        lines.append(build_token_line(r, token, end_at, trending_url, info_cache, tonapi_key))
-        r += 1
-    return "\n".join(lines)
+    sym = html_escape(info.get("symbol", "???") or "???")
+    chg = float(info.get("change24h", 0) or 0)
+
+    return f"{_badge(rank)}<b>{rank}</b> - <b>${sym}</b>  <b>{fmt_change(chg)}</b>"
 
 def build_trending_message(
     paid_top3: List[Dict[str, Any]],
@@ -100,20 +52,57 @@ def build_trending_message(
     support_username: str,
     book_bot_username: str,
     tonapi_key: str,
-):
-    msg = []
-    msg.append("📈 <b>SpyTON Trending</b>\n")
-    msg.append(f"🔥 Book Trending: <b>{html_escape(book_bot_username)}</b>")
-    msg.append(f"💬 Support: <b>{html_escape(support_username)}</b>")
-    msg.append("")
+    refresh_seconds: int = 10,
+) -> str:
+    """
+    Output format inspired by your screenshot:
+    - ranks 1–3 (red)
+    - ranks 4–10 (gray)
+    - ranks 11–15 (green)
+    """
+    info_cache: Dict[str, Any] = {}
 
-    msg.append(build_group("TOP 3 (PAID)", paid_top3, 3, trending_url, tonapi_key))
-    msg.append("")
-    msg.append(build_group("TOP 10 (PAID)", paid_top10, 10, trending_url, tonapi_key))
-    msg.append("")
-    msg.append(build_group("ANY AVAILABLE (PAID)", paid_any, 10, trending_url, tonapi_key))
-    msg.append("")
-    msg.append(build_group("ORGANIC (24H VOLUME)", organic, 10, trending_url, tonapi_key))
+    # 1–3 from TOP3 paid
+    top3_sorted = _pick_sorted(paid_top3, info_cache, tonapi_key, limit=3)
+    top3_tokens = [b["token_input"] for b in top3_sorted]
 
-    msg.append("\n⚡ Rankings are based on <b>24H Volume</b> inside each section.")
-    return "\n".join(msg)
+    # 4–10 from TOP10 + ANY paid, excluding TOP3 tokens
+    paid_pool = [b for b in (paid_top10 + paid_any) if b["token_input"] not in set(top3_tokens)]
+    mid_sorted = _pick_sorted(paid_pool, info_cache, tonapi_key, limit=7)
+    mid_tokens = [b["token_input"] for b in mid_sorted]
+
+    # 11–15 from organic, excluding paid tokens
+    paid_all = set(top3_tokens + mid_tokens)
+    org_pool = [b for b in organic if b.get("token_input") not in paid_all]
+    org_sorted = _pick_sorted(org_pool, info_cache, tonapi_key, limit=5)
+    org_tokens = [b["token_input"] for b in org_sorted]
+
+    lines: List[str] = []
+    lines.append(f"<b>SpyTON Trending</b>")
+    lines.append(f"🔴 <a href='{trending_url}'>@{html_escape(trending_url.split('/')[-1])}</a>")
+    lines.append("")
+
+    # ranks
+    rank = 1
+    for t in top3_tokens:
+        lines.append(_line(rank, t, info_cache, tonapi_key))
+        rank += 1
+
+    lines.append("────────────")
+
+    for t in mid_tokens:
+        lines.append(_line(rank, t, info_cache, tonapi_key))
+        rank += 1
+
+    lines.append("────────────")
+
+    for t in org_tokens:
+        lines.append(_line(rank, t, info_cache, tonapi_key))
+        rank += 1
+
+    lines.append("")
+    lines.append(
+        f"ℹ️ Trending data is automatically updated by <b>{html_escape(book_bot_username)}</b> every <b>{int(refresh_seconds)}</b> seconds"
+    )
+
+    return "\n".join(lines)

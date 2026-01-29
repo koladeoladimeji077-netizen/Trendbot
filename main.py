@@ -123,6 +123,15 @@ def kb_invoice(booking_id: str):
         [InlineKeyboardButton("⬅️ Back Home", callback_data="back_home")]
     ])
 
+def kb_trending_channel():
+    # Button shown on the pinned leaderboard message (channel)
+    # Uses the bot username so users can book directly
+    bb = BOOK_BOT_USERNAME.replace("@", "").strip()
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔥 Book Trending", url=f"https://t.me/{bb}")]
+    ])
+
+
 def escape_html(s: str) -> str:
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
@@ -362,6 +371,20 @@ async def verify_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return S_INVOICE
 
+
+    # Safety: if tier is somehow overbooked, do NOT activate.
+    slot_type = b.get("slot_type", "")
+    limit = SLOT_LIMIT.get(slot_type, 0)
+    if limit and count_locked(slot_type) > limit:
+        await q.edit_message_text(
+            f"❌ <b>{slot_type}</b> is currently FULL.\n\n"
+            "✅ Payment was found, but this tier has no free slot right now.\n"
+            "Please contact admin/support to switch tier or arrange a refund.",
+            parse_mode="HTML",
+            reply_markup=kb_main()
+        )
+        return ConversationHandler.END
+
     start_at = now_ts()
     end_at = start_at + (int(b["hours"]) * 3600)
 
@@ -385,7 +408,8 @@ async def ensure_trending_message(app_: Application):
         chat_id=TRENDING_CHANNEL_ID,
         text="📈 <b>SpyTON Trending (initializing...)</b>",
         parse_mode="HTML",
-        disable_web_page_preview=True
+        disable_web_page_preview=True,
+        reply_markup=kb_trending_channel()
     )
     set_meta("trending_message_id", str(sent.message_id))
     return sent.message_id
@@ -415,6 +439,7 @@ async def refresh_trending(app_: Application):
         SUPPORT_USERNAME,
         BOOK_BOT_USERNAME,
         TONAPI_KEY,
+        REFRESH_SECONDS,
     )
 
     msg_id = await ensure_trending_message(app_)
@@ -424,11 +449,33 @@ async def refresh_trending(app_: Application):
             message_id=msg_id,
             text=text,
             parse_mode="HTML",
-            disable_web_page_preview=True
+            disable_web_page_preview=True,
+            reply_markup=kb_trending_channel()
         )
-    except Exception:
-        set_meta("trending_message_id", "")
-        await ensure_trending_message(app_)
+    except Exception as e:
+        # Prevent spam: ONLY create a new message if the old one truly doesn't exist.
+        # If the bot is missing "Edit messages" permission in the channel, editing will fail
+        # and we MUST NOT keep sending new messages every refresh.
+        err = str(e).lower()
+        print("❌ edit_message_text failed:", e)
+
+        # Common cases that mean the message is gone / invalid → create a fresh one once.
+        not_found = ("message to edit not found" in err) or ("message_id_invalid" in err) or ("message identifier is not valid" in err)
+
+        # Common cases that mean we just don't have permission to edit → stop spamming.
+        no_rights = ("not enough rights" in err) or ("chat_admin_required" in err) or ("message can't be edited" in err) or ("forbidden" in err)
+
+        if not_found:
+            set_meta("trending_message_id", "")
+            await ensure_trending_message(app_)
+        elif no_rights:
+            # Keep the existing message id; just skip updates until admin fixes permissions.
+            # (Make the bot an ADMIN in the channel with "Edit messages" enabled.)
+            pass
+        else:
+            # For all other errors (HTML parse, network, etc.) do not spam new messages.
+            pass
+
 
 async def job_refresh(context: ContextTypes.DEFAULT_TYPE):
     await refresh_trending(context.application)
@@ -438,6 +485,13 @@ async def posttrending(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     msg_id = await ensure_trending_message(context.application)
     await update.message.reply_text(f"✅ Trending message created: {msg_id}")
+
+async def resettrending(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    set_meta("trending_message_id", "")
+    msg_id = await ensure_trending_message(context.application)
+    await update.message.reply_text(f"✅ Trending message reset. New message id: {msg_id}")
 
 async def force_refresh(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
@@ -465,6 +519,7 @@ def build_app():
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("admin", admin))
     application.add_handler(CommandHandler("posttrending", posttrending))
+    application.add_handler(CommandHandler("resettrending", resettrending))
     application.add_handler(CommandHandler("refresh", force_refresh))
 
     application.add_handler(conv)
