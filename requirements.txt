@@ -1,0 +1,5 @@
+python-telegram-bot[job-queue]==22.5
+requests==2.32.3
+Flask==3.0.3
+# NOTE: do NOT install the `telegram` PyPI package.
+# It can conflict with `python-telegram-bot`.
