@@ -4,44 +4,59 @@ from html import escape as html_escape
 
 from tokeninfo import token_card
 
-def fmt_change(x: float) -> str:
+def fmt_usd(x: float) -> str:
     try:
         x = float(x)
     except Exception:
         x = 0.0
-    # show sign like +2% / -6%
-    sign = "+" if x > 0 else ""
-    return f"{sign}{x:.0f}%"
+    if x >= 1_000_000_000:
+        return f"${x/1_000_000_000:.2f}B"
+    if x >= 1_000_000:
+        return f"${x/1_000_000:.2f}M"
+    if x >= 1_000:
+        return f"${x/1_000:.2f}K"
+    return f"${x:,.0f}"
 
-def _pick_sorted(items: List[Dict[str, Any]], info_cache: dict, tonapi_key: str, limit: int) -> List[Dict[str, Any]]:
-    """Sort by 24h volume (desc) using tokeninfo cache; return up to limit."""
+def _time_left(end_at: int) -> str:
+    s = max(0, end_at - int(time.time()))
+    h = s // 3600
+    m = (s % 3600) // 60
+    if h <= 0 and m <= 0:
+        return "0m"
+    if h <= 0:
+        return f"{m}m"
+    return f"{h}h {m}m"
+
+def _rank_prefix(rank: int) -> str:
+    """Prefix that mimics the boxed rank style in the reference screenshot."""
+    if rank <= 3:
+        return f"🟥{rank}🟥"
+    if rank <= 10:
+        return f"⬛️{rank}⬛️"
+    return f"🟩{rank}🟩"
+def _score_volume(item: Dict[str, Any], info_cache: dict, tonapi_key: str) -> float:
+    token = item.get("token_input") or ""
+    if token and token not in info_cache:
+        info_cache[token] = token_card(token, tonapi_key)
+    info = info_cache.get(token, {}) or {}
+    return float(info.get("volume24h", item.get("volume24h", 0) or 0) or 0)
+
+def _sort_by_volume(items: List[Dict[str, Any]], info_cache: dict, tonapi_key: str) -> List[Dict[str, Any]]:
     scored: List[Tuple[float, Dict[str, Any]]] = []
     for it in items:
-        token = it["token_input"]
-        if token not in info_cache:
-            info_cache[token] = token_card(token, tonapi_key)
-        vol = float(info_cache[token].get("volume24h", 0) or 0)
-        scored.append((vol, it))
+        scored.append((_score_volume(it, info_cache, tonapi_key), it))
     scored.sort(key=lambda x: x[0], reverse=True)
-    return [x[1] for x in scored[:limit]]
+    return [x[1] for x in scored]
 
-def _badge(rank: int) -> str:
-    # approximate the red/gray/green number blocks from your reference screenshot
-    if rank <= 3:
-        return "🟥"
-    if rank <= 10:
-        return "⬛️"
-    return "🟩"
-
-def _line(rank: int, token_addr: str, info_cache: dict, tonapi_key: str) -> str:
-    if token_addr not in info_cache:
-        info_cache[token_addr] = token_card(token_addr, tonapi_key)
-    info = info_cache[token_addr]
-
-    sym = html_escape(info.get("symbol", "???") or "???")
-    chg = float(info.get("change24h", 0) or 0)
-
-    return f"{_badge(rank)}<b>{rank}</b> - <b>${sym}</b>  <b>{fmt_change(chg)}</b>"
+def _append_unique(dst: List[Dict[str, Any]], src: List[Dict[str, Any]], seen_tokens: set, limit: int):
+    for it in src:
+        if len(dst) >= limit:
+            return
+        token = it.get("token_input") or ""
+        if not token or token in seen_tokens:
+            continue
+        seen_tokens.add(token)
+        dst.append(it)
 
 def build_trending_message(
     paid_top3: List[Dict[str, Any]],
@@ -51,58 +66,110 @@ def build_trending_message(
     trending_url: str,
     support_username: str,
     book_bot_username: str,
+    refresh_seconds: int,
     tonapi_key: str,
-    refresh_seconds: int = 10,
-) -> str:
-    """
-    Output format inspired by your screenshot:
-    - ranks 1–3 (red)
-    - ranks 4–10 (gray)
-    - ranks 11–15 (green)
-    """
-    info_cache: Dict[str, Any] = {}
+    top_n: int = 10,
+):
+    # Build a single 1..N leaderboard with separators at 3 and 10 (like the reference screenshot).
+    info_cache: dict = {}
 
-    # 1–3 from TOP3 paid
-    top3_sorted = _pick_sorted(paid_top3, info_cache, tonapi_key, limit=3)
-    top3_tokens = [b["token_input"] for b in top3_sorted]
+    try:
+        top_n = int(top_n)
+    except Exception:
+        top_n = 10
+    if top_n <= 0:
+        top_n = 10
+    # Hard-cap to keep message compact and avoid Telegram length issues.
+    if top_n > 30:
+        top_n = 30
 
-    # 4–10 from TOP10 + ANY paid, excluding TOP3 tokens
-    paid_pool = [b for b in (paid_top10 + paid_any) if b["token_input"] not in set(top3_tokens)]
-    mid_sorted = _pick_sorted(paid_pool, info_cache, tonapi_key, limit=7)
-    mid_tokens = [b["token_input"] for b in mid_sorted]
+    paid_top3 = _sort_by_volume(paid_top3, info_cache, tonapi_key)
+    paid_top10 = _sort_by_volume(paid_top10, info_cache, tonapi_key)
+    paid_any  = _sort_by_volume(paid_any,  info_cache, tonapi_key)
+    organic   = _sort_by_volume(organic,   info_cache, tonapi_key)
 
-    # 11–15 from organic, excluding paid tokens
-    paid_all = set(top3_tokens + mid_tokens)
-    org_pool = [b for b in organic if b.get("token_input") not in paid_all]
-    org_sorted = _pick_sorted(org_pool, info_cache, tonapi_key, limit=5)
-    org_tokens = [b["token_input"] for b in org_sorted]
+    ordered: List[Dict[str, Any]] = []
+    seen = set()
 
+    # Fill ranks
+    _append_unique(ordered, paid_top3, seen, 3)
+    if len(ordered) < 3:
+        _append_unique(ordered, paid_top10, seen, 3)
+    if len(ordered) < 3:
+        _append_unique(ordered, paid_any, seen, 3)
+    if len(ordered) < 3:
+        _append_unique(ordered, organic, seen, 3)
+
+    # Fill up to top_n
+    _append_unique(ordered, paid_top10, seen, top_n)
+    _append_unique(ordered, paid_any,  seen, top_n)
+    _append_unique(ordered, organic,   seen, top_n)
+
+    # Header (channel name + handle link)
     lines: List[str] = []
-    lines.append(f"<b>SpyTON Trending</b>")
-    lines.append(f"🔴 <a href='{trending_url}'>@{html_escape(trending_url.split('/')[-1])}</a>")
+    lines.append("<b>SpyTON Trending</b>")
+    handle = (trending_url.rsplit('/', 1)[-1] or '').strip()
+    if handle and not handle.startswith('@'):
+        handle = '@' + handle
+    lines.append(f"🔴 <a href='{html_escape(trending_url)}'>{html_escape(handle) if handle else html_escape(trending_url)}</a>")
     lines.append("")
 
-    # ranks
-    rank = 1
-    for t in top3_tokens:
-        lines.append(_line(rank, t, info_cache, tonapi_key))
-        rank += 1
+    # Separator line similar to the screenshot
+    sep = "────────────────────"
 
-    lines.append("────────────")
+    max_rank = min(top_n, len(ordered))
+    for i in range(max_rank):
+        rank = i + 1
+        it = ordered[i]
+        token = it.get("token_input") or ""
+        if token not in info_cache:
+            info_cache[token] = token_card(token, tonapi_key)
+        info = info_cache.get(token, {}) or {}
 
-    for t in mid_tokens:
-        lines.append(_line(rank, t, info_cache, tonapi_key))
-        rank += 1
+        sym = html_escape(info.get("symbol", "???") or "???")
+        vol = float(info.get("volume24h", it.get("volume24h", 0) or 0) or 0)
+        prefix = _rank_prefix(rank)
+        # The reference uses simple symbol + % change, no extra timer text.
+        chg = float(info.get("change24h", 0) or 0)
+        # Match compact style like “-6%” / “+2%”
+        chg_txt = f"{chg:+.0f}%" if abs(chg) >= 1 else f"{chg:+.1f}%"
+        # Use regular weight for % (Telegram doesn't support colors; keep it clean)
+        # Links: token (Chart) + TG (if provided). Token's chart link falls back to Dexscreener pairUrl.
+        chart_url = (it.get("chart_link") or "").strip() or (info.get("pairUrl") or "").strip()
+        tg_url = (it.get("telegram_link") or "").strip()
 
-    lines.append("────────────")
+        # Make $SYMBOL clickable to Chart when available.
+        if chart_url:
+            sym_html = f"<a href='{html_escape(chart_url)}'><b>${sym}</b></a>"
+        else:
+            sym_html = f"<b>${sym}</b>"
 
-    for t in org_tokens:
-        lines.append(_line(rank, t, info_cache, tonapi_key))
-        rank += 1
+        extra_links = []
+        if chart_url:
+            extra_links.append(f"<a href='{html_escape(chart_url)}'>📈 Chart</a>")
+        if tg_url:
+            extra_links.append(f"<a href='{html_escape(tg_url)}'>💬 TG</a>")
+
+        if extra_links:
+            links_txt = " | ".join(extra_links)
+            lines.append(f"{prefix} - {sym_html} {html_escape(chg_txt)}\n{links_txt}")
+        else:
+            lines.append(f"{prefix} - {sym_html} {html_escape(chg_txt)}")
+
+        if rank == 3 or rank == 10:
+            lines.append(sep)
+
+    if max_rank == 0:
+        lines.append("No tokens yet.")
 
     lines.append("")
-    lines.append(
-        f"ℹ️ Trending data is automatically updated by <b>{html_escape(book_bot_username)}</b> every <b>{int(refresh_seconds)}</b> seconds"
-    )
-
+    # Footer (like screenshot)
+    bot_u = html_escape(book_bot_username)
+    try:
+        rs = int(refresh_seconds)
+    except Exception:
+        rs = 10
+    # Match the “every 10 seconds” footer style in the reference
+    lines.append(f"ℹ️ Trending data is automatically updated by {bot_u} every {rs} seconds")
+    lines.append(f"💬 Support: <b>{html_escape(support_username)}</b>")
     return "\n".join(lines)

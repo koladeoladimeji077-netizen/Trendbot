@@ -18,10 +18,11 @@ async def error_handler(update, context):
 import uuid
 import threading
 import asyncio
-import os
+import hashlib
 
 from flask import Flask
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import BadRequest, RetryAfter, TelegramError
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -45,6 +46,8 @@ from config import (
     TRENDING_CHANNEL_USERNAME,
     SUPPORT_USERNAME,
     BOOK_BOT_USERNAME,
+    LEADERBOARD_TOP_N,
+    LEADERBOARD_MESSAGE_ID,
 )
 
 from db import (
@@ -62,6 +65,7 @@ from db import (
     count_locked,
     earliest_unlock,
     fmt_wait,
+    update_links_for_token,
 )
 
 from tonapi import find_payment_tx
@@ -69,7 +73,31 @@ from ranking import build_trending_message
 from tokeninfo import token_card
 from organic_scanner import get_organic_top
 
-S_TOKEN, S_SLOT, S_HOURS, S_INVOICE = range(4)
+# ------------------- concurrency guards -------------------
+# Prevent multiple refresh jobs (or callbacks) from running at the same time.
+REFRESH_LOCK = asyncio.Lock()
+# Prevent duplicate "Initializing..." leaderboard posts when two tasks race.
+TRENDING_MSG_LOCK = asyncio.Lock()
+
+async def safe_edit_message(q, text: str, **kwargs):
+    """Edit callback message; if Telegram refuses (old message, etc.), fallback to sending."""
+    try:
+        await q.edit_message_text(text, **kwargs)
+        return
+    except BadRequest as e:
+        # Typical cases: "Message can't be edited", "message to edit not found"
+        print("safe_edit_message BadRequest:", e)
+    except Exception as e:
+        print("safe_edit_message error:", e)
+
+    # Fallback: send a new message to the same chat so user doesn't see "Bot error".
+    try:
+        await q.message.reply_text(text, **kwargs)
+    except Exception as e:
+        print("safe_edit_message fallback send failed:", e)
+
+# Booking flow states
+S_TOKEN, S_TG, S_CHART, S_SLOT, S_HOURS, S_INVOICE = range(6)
 
 app = Flask(__name__)
 
@@ -86,9 +114,7 @@ def health():
     return "ok ✅"
 
 def run_web():
-    # Railway provides PORT automatically. Replit often uses 8080.
-    port = int(os.getenv("PORT", "8080"))
-    app.run(host="0.0.0.0", port=port)
+    app.run(host="0.0.0.0", port=8080)
 
 def is_admin(uid: int) -> bool:
     return uid == ADMIN_ID
@@ -98,6 +124,16 @@ def kb_main():
         [InlineKeyboardButton("🔥 Book Trending", callback_data="book")],
         [InlineKeyboardButton("📌 My Pending Payments", callback_data="mypending")],
         [InlineKeyboardButton("💬 Support", url=f"https://t.me/{SUPPORT_USERNAME.replace('@','')}")],
+    ])
+
+
+def kb_channel():
+    # Inline keyboard for CHANNEL posts (channels support URL buttons only)
+    bot_user = BOOK_BOT_USERNAME.replace("@", "").strip()
+    sup_user = SUPPORT_USERNAME.replace("@", "").strip()
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔥 Book Trending", url=f"https://t.me/{bot_user}")],
+        [InlineKeyboardButton("💬 Support", url=f"https://t.me/{sup_user}")],
     ])
 
 def kb_slot():
@@ -122,15 +158,6 @@ def kb_invoice(booking_id: str):
         [InlineKeyboardButton("✅ Verify Payment", callback_data=f"verify|{booking_id}")],
         [InlineKeyboardButton("⬅️ Back Home", callback_data="back_home")]
     ])
-
-def kb_trending_channel():
-    # Button shown on the pinned leaderboard message (channel)
-    # Uses the bot username so users can book directly
-    bb = BOOK_BOT_USERNAME.replace("@", "").strip()
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🔥 Book Trending", url=f"https://t.me/{bb}")]
-    ])
-
 
 def escape_html(s: str) -> str:
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -224,12 +251,91 @@ async def token_received(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"<b>{escape_html(info['name'])}</b> ({escape_html(info['symbol'])})\n"
         f"💰 Price: <b>${info['price']:,.6f}</b>\n"
         f"📊 24h Vol: <b>${info['volume24h']:,.0f}</b>\n"
-        f"💦 Liquidity: <b>${info['liquidity']:,.0f}</b>\n\n"
-        f"Now choose slot type:"
+        f"💦 Liquidity: <b>${info['liquidity']:,.0f}</b>\n"
+        + (f"📈 Chart: {escape_html(info.get('pairUrl','') or 'auto')}")
+        + "\n\n"
+        "Now send your <b>Telegram link</b> (project group/channel)\n"
+        "Example: <code>https://t.me/MyTokenPortal</code>\n"
+        "Type <code>skip</code> if you don’t want to show TG link."
     )
 
     context.user_data["token_input"] = token_input
-    await update.message.reply_text(preview, parse_mode="HTML", reply_markup=kb_slot())
+    context.user_data["token_info"] = info
+    await update.message.reply_text(preview, parse_mode="HTML", disable_web_page_preview=True)
+    return S_TG
+
+
+def _normalize_tg_link(text: str) -> str:
+    t = (text or "").strip()
+    if not t:
+        return ""
+    if t.lower() == "skip":
+        return ""
+    if t.startswith("@"):  # @username
+        return "https://t.me/" + t[1:]
+    if t.startswith("t.me/"):
+        return "https://" + t
+    if t.startswith("https://t.me/"):
+        return t
+    if t.startswith("http://t.me/"):
+        return "https://" + t[len("http://") :]
+    return ""
+
+
+def _normalize_url(text: str) -> str:
+    t = (text or "").strip()
+    if not t or t.lower() == "skip":
+        return ""
+    if t.startswith("http://") or t.startswith("https://"):
+        return t
+    return ""
+
+
+async def tg_received(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    raw = (update.message.text or "").strip()
+    tg = _normalize_tg_link(raw)
+    if raw.lower() != "skip" and not tg:
+        await update.message.reply_text(
+            "❌ Invalid Telegram link. Send like <code>https://t.me/YourPortal</code> or type <code>skip</code>.",
+            parse_mode="HTML",
+        )
+        return S_TG
+
+    context.user_data["telegram_link"] = tg
+
+    info = context.user_data.get("token_info") or {}
+    auto_chart = (info.get("pairUrl") or "").strip()
+    msg = (
+        "✅ Telegram saved.\n\n"
+        "Now send your <b>Chart link</b> (Dexscreener / STON / DeDust).\n"
+        "Type <code>skip</code> to use auto chart.\n\n"
+        f"Auto chart detected: {escape_html(auto_chart) if auto_chart else 'none'}"
+    )
+    await update.message.reply_text(msg, parse_mode="HTML", disable_web_page_preview=True)
+    return S_CHART
+
+
+async def chart_received(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    raw = (update.message.text or "").strip()
+    url = _normalize_url(raw)
+    if raw.lower() != "skip" and not url:
+        await update.message.reply_text(
+            "❌ Invalid chart link. Send a full link starting with https:// (or type <code>skip</code>).",
+            parse_mode="HTML",
+        )
+        return S_CHART
+
+    info = context.user_data.get("token_info") or {}
+    auto_chart = (info.get("pairUrl") or "").strip()
+    chart = url or auto_chart
+    context.user_data["chart_link"] = chart
+
+    await update.message.reply_text(
+        "✅ Links saved. Now choose slot type:",
+        parse_mode="HTML",
+        reply_markup=kb_slot(),
+        disable_web_page_preview=True,
+    )
     return S_SLOT
 
 async def slot_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -305,6 +411,8 @@ async def hours_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "user_id": q.from_user.id,
         "username": q.from_user.username or "",
         "token_input": token_input,
+        "telegram_link": context.user_data.get("telegram_link", "") or "",
+        "chart_link": context.user_data.get("chart_link", "") or "",
         "slot_type": slot_type,
         "hours": hours,
         "price_ton": price_ton,
@@ -334,7 +442,7 @@ async def verify_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = q.data
 
     if data == "back_home":
-        await q.edit_message_text("📈 SpyTON Trending Bot", reply_markup=kb_main())
+        await safe_edit_message(q, "📈 SpyTON Trending Bot", reply_markup=kb_main())
         return ConversationHandler.END
 
     if not data.startswith("verify|"):
@@ -343,11 +451,12 @@ async def verify_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
     booking_id = data.split("|", 1)[1]
     b = get_booking(booking_id)
     if not b:
-        await q.edit_message_text("❌ Booking not found.")
+        await safe_edit_message(q, "❌ Booking not found.")
         return ConversationHandler.END
 
     if b["status"] != "PENDING":
-        await q.edit_message_text(
+        await safe_edit_message(
+            q,
             f"✅ This booking is already <b>{b['status']}</b>.",
             parse_mode="HTML",
             reply_markup=kb_main()
@@ -360,7 +469,8 @@ async def verify_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
         print('find_payment_tx error:', e)
         tx_hash = None
     if not tx_hash:
-        await q.edit_message_text(
+        await safe_edit_message(
+            q,
             "❌ Payment not found yet.\n\n"
             "Make sure:\n"
             "✅ Correct amount\n"
@@ -371,26 +481,30 @@ async def verify_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return S_INVOICE
 
-
-    # Safety: if tier is somehow overbooked, do NOT activate.
-    slot_type = b.get("slot_type", "")
-    limit = SLOT_LIMIT.get(slot_type, 0)
-    if limit and count_locked(slot_type) > limit:
-        await q.edit_message_text(
-            f"❌ <b>{slot_type}</b> is currently FULL.\n\n"
-            "✅ Payment was found, but this tier has no free slot right now.\n"
-            "Please contact admin/support to switch tier or arrange a refund.",
-            parse_mode="HTML",
-            reply_markup=kb_main()
-        )
-        return ConversationHandler.END
-
     start_at = now_ts()
     end_at = start_at + (int(b["hours"]) * 3600)
 
-    update_booking_status(booking_id, "ACTIVE", start_at=start_at, end_at=end_at, tx_hash=tx_hash)
+    try:
+        update_booking_status(booking_id, "ACTIVE", start_at=start_at, end_at=end_at, tx_hash=tx_hash)
+    except Exception as e:
+        # Most common cause is a temporary sqlite lock; tell user to retry
+        print("update_booking_status error:", e)
+        await safe_edit_message(
+            q,
+            "❌ Bot busy (db). Please try again in 10 seconds.",
+            reply_markup=kb_invoice(booking_id)
+        )
+        return S_INVOICE
 
-    await q.edit_message_text(
+    # Refresh the channel leaderboard immediately so the user sees it right away
+    try:
+        async with REFRESH_LOCK:
+            await refresh_trending(context.application)
+    except Exception as e:
+        print("refresh_trending after payment failed:", e)
+
+    await safe_edit_message(
+        q,
         "✅ <b>Payment Verified!</b>\n\n"
         f"Your token is now <b>ACTIVE</b> on {TRENDING_CHANNEL_USERNAME} 🚀\n"
         "It will appear within the next refresh.",
@@ -400,21 +514,34 @@ async def verify_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return ConversationHandler.END
 
 async def ensure_trending_message(app_: Application):
-    msg_id = get_meta("trending_message_id")
-    if msg_id:
-        return int(msg_id)
+    # Guard against races where two refresh tasks both try to create the first message.
+    async with TRENDING_MSG_LOCK:
+        msg_id = get_meta("trending_message_id")
+        if msg_id and str(msg_id).isdigit():
+            return int(msg_id)
 
-    sent = await app_.bot.send_message(
-        chat_id=TRENDING_CHANNEL_ID,
-        text="📈 <b>SpyTON Trending (initializing...)</b>",
-        parse_mode="HTML",
-        disable_web_page_preview=True,
-        reply_markup=kb_trending_channel()
-    )
-    set_meta("trending_message_id", str(sent.message_id))
-    return sent.message_id
+        # If you want to re-use an existing channel message (e.g. a pinned post),
+        # set LEADERBOARD_MESSAGE_ID in Secrets.
+        if isinstance(LEADERBOARD_MESSAGE_ID, int) and LEADERBOARD_MESSAGE_ID > 0:
+            set_meta("trending_message_id", str(LEADERBOARD_MESSAGE_ID))
+            # Reset hash so first edit always happens
+            set_meta("trending_last_hash", "")
+            return int(LEADERBOARD_MESSAGE_ID)
+
+        sent = await app_.bot.send_message(
+            chat_id=TRENDING_CHANNEL_ID,
+            text="📌 <b>SpyTON Trending</b>\n\nInitializing...",
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+            reply_markup=kb_channel()
+        )
+        set_meta("trending_message_id", str(sent.message_id))
+        # Reset hash so first edit always happens
+        set_meta("trending_last_hash", "")
+        return sent.message_id
 
 async def refresh_trending(app_: Application):
+    # Expire slots/invoices first
     expire_active_bookings()
     expire_pending_bookings(PENDING_EXPIRE_MIN * 60)
 
@@ -423,6 +550,7 @@ async def refresh_trending(app_: Application):
     paid_top10 = [b for b in active if b["slot_type"] == "TOP10"]
     paid_any = [b for b in active if b["slot_type"] == "ANY"]
 
+    # Fill organic slots (exclude paid tokens so they don't duplicate)
     paid_tokens = set([b["token_input"] for b in active])
     organic = await asyncio.to_thread(get_organic_top, ORGANIC_FILL_MAX, paid_tokens)
 
@@ -438,11 +566,23 @@ async def refresh_trending(app_: Application):
         trending_url,
         SUPPORT_USERNAME,
         BOOK_BOT_USERNAME,
-        TONAPI_KEY,
         REFRESH_SECONDS,
+        TONAPI_KEY,
+        LEADERBOARD_TOP_N,
     )
 
+    # If message didn't change, don't call edit (prevents duplicates + BadRequest: Message is not modified)
+    new_hash = hashlib.md5(text.encode("utf-8")).hexdigest()
+    last_hash = (get_meta("trending_last_hash") or "").strip()
+
     msg_id = await ensure_trending_message(app_)
+
+    if last_hash == new_hash:
+        return
+
+    # Telegram message hard limit is 4096 characters
+    if len(text) > 4096:
+        text = text[:4000] + "\n\n⚠️ <i>List truncated (too many tokens).</i>"
     try:
         await app_.bot.edit_message_text(
             chat_id=TRENDING_CHANNEL_ID,
@@ -450,35 +590,74 @@ async def refresh_trending(app_: Application):
             text=text,
             parse_mode="HTML",
             disable_web_page_preview=True,
-            reply_markup=kb_trending_channel()
+            reply_markup=kb_channel()
         )
-    except Exception as e:
-        # Prevent spam: ONLY create a new message if the old one truly doesn't exist.
-        # If the bot is missing "Edit messages" permission in the channel, editing will fail
-        # and we MUST NOT keep sending new messages every refresh.
-        err = str(e).lower()
-        print("❌ edit_message_text failed:", e)
+        set_meta("trending_last_hash", new_hash)
 
-        # Common cases that mean the message is gone / invalid → create a fresh one once.
-        not_found = ("message to edit not found" in err) or ("message_id_invalid" in err) or ("message identifier is not valid" in err)
+    except RetryAfter as e:
+        # Flood control: wait and try once again
+        await asyncio.sleep(int(getattr(e, "retry_after", 1)) + 1)
+        try:
+            await app_.bot.edit_message_text(
+                chat_id=TRENDING_CHANNEL_ID,
+                message_id=msg_id,
+                text=text,
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+            reply_markup=kb_channel()
+            )
+            set_meta("trending_last_hash", new_hash)
+        except Exception as e2:
+            print("❌ refresh_trending retry failed:", e2)
 
-        # Common cases that mean we just don't have permission to edit → stop spamming.
-        no_rights = ("not enough rights" in err) or ("chat_admin_required" in err) or ("message can't be edited" in err) or ("forbidden" in err)
+    except BadRequest as e:
+        # DON'T clear message id for harmless errors (this caused multiple 'initializing...' posts)
+        msg = str(e).lower()
 
-        if not_found:
+        if "message is not modified" in msg:
+            set_meta("trending_last_hash", new_hash)
+            return
+
+        # If message was deleted / not found, recreate (rate-limited) to prevent spam.
+        if ("message to edit not found" in msg) or ("message_id_invalid" in msg) or ("chat not found" in msg):
+            # Prevent infinite re-creating every refresh if permissions or chat_id is wrong
+            # (this is what causes "auto posting" spam).
+            last = get_meta("trending_recreate_ts") or "0"
+            try:
+                last_ts = int(last)
+            except Exception:
+                last_ts = 0
+            now = now_ts()
+            if now - last_ts < 300:
+                print("⚠️ recreate blocked (rate limit). Fix channel permissions / message id.")
+                return
+
+            set_meta("trending_recreate_ts", str(now))
             set_meta("trending_message_id", "")
-            await ensure_trending_message(app_)
-        elif no_rights:
-            # Keep the existing message id; just skip updates until admin fixes permissions.
-            # (Make the bot an ADMIN in the channel with "Edit messages" enabled.)
-            pass
-        else:
-            # For all other errors (HTML parse, network, etc.) do not spam new messages.
-            pass
+            msg_id = await ensure_trending_message(app_)
+            try:
+                await app_.bot.edit_message_text(
+                    chat_id=TRENDING_CHANNEL_ID,
+                    message_id=msg_id,
+                    text=text,
+                    parse_mode="HTML",
+                    disable_web_page_preview=True,
+            reply_markup=kb_channel()
+                )
+                set_meta("trending_last_hash", new_hash)
+            except Exception as e2:
+                print("❌ recreate trending message failed:", e2)
+            return
 
+        print("❌ refresh_trending BadRequest:", e)
+
+    except TelegramError as e:
+        # Other Telegram errors: log only (do not spam new messages)
+        print("❌ refresh_trending TelegramError:", e)
 
 async def job_refresh(context: ContextTypes.DEFAULT_TYPE):
-    await refresh_trending(context.application)
+    async with REFRESH_LOCK:
+        await refresh_trending(context.application)
 
 async def posttrending(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
@@ -486,18 +665,66 @@ async def posttrending(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg_id = await ensure_trending_message(context.application)
     await update.message.reply_text(f"✅ Trending message created: {msg_id}")
 
-async def resettrending(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
-        return
-    set_meta("trending_message_id", "")
-    msg_id = await ensure_trending_message(context.application)
-    await update.message.reply_text(f"✅ Trending message reset. New message id: {msg_id}")
-
 async def force_refresh(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
         return
-    await refresh_trending(context.application)
+    async with REFRESH_LOCK:
+        await refresh_trending(context.application)
     await update.message.reply_text("✅ Refreshed.")
+
+
+async def setmsg(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin: set the channel leaderboard message id manually (prevents duplicates)."""
+    if not is_admin(update.effective_user.id):
+        return
+    if not context.args or not str(context.args[0]).isdigit():
+        await update.message.reply_text('Usage: /setmsg <message_id>')
+        return
+    set_meta('trending_message_id', str(context.args[0]).strip())
+    await update.message.reply_text(f"✅ Set trending_message_id = {context.args[0]}")
+
+async def clearmessage(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin: clear stored message id so bot will create a fresh pinned message."""
+    if not is_admin(update.effective_user.id):
+        return
+    set_meta('trending_message_id', '')
+    set_meta('trending_last_hash', '')
+    await update.message.reply_text('✅ Cleared stored message id + hash. Bot will create a new message on next refresh.')
+
+
+async def setlinks(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin: update TG + Chart links for an existing token (useful for already-active bookings)."""
+    if not is_admin(update.effective_user.id):
+        return
+    if not context.args or len(context.args) < 2:
+        await update.message.reply_text(
+            "Usage:\n/setlinks <token_address> <telegram_link_or_skip> [chart_link_or_skip]",
+        )
+        return
+    token = (context.args[0] or "").strip()
+    tg_raw = (context.args[1] or "").strip()
+    chart_raw = (context.args[2] or "").strip() if len(context.args) >= 3 else "skip"
+
+    tg = _normalize_tg_link(tg_raw)
+    chart = _normalize_url(chart_raw)
+
+    if tg_raw.lower() != "skip" and not tg:
+        await update.message.reply_text("❌ Invalid TG link. Use https://t.me/... or 'skip'.")
+        return
+    if chart_raw.lower() != "skip" and not chart:
+        await update.message.reply_text("❌ Invalid chart link. Use https://... or 'skip'.")
+        return
+
+    # If chart is skipped, try auto from token_card
+    if not chart:
+        try:
+            info = await asyncio.to_thread(token_card, token, TONAPI_KEY)
+            chart = (info.get("pairUrl") or "").strip()
+        except Exception:
+            chart = ""
+
+    update_links_for_token(token, telegram_link=tg, chart_link=chart)
+    await update.message.reply_text("✅ Links updated for token (ACTIVE/PENDING bookings).")
 
 def build_app():
     application = Application.builder().token(BOT_TOKEN).build()
@@ -506,6 +733,8 @@ def build_app():
         entry_points=[CallbackQueryHandler(on_main_buttons, pattern="^(book|mypending|back_home)$")],
         states={
             S_TOKEN: [MessageHandler(filters.TEXT & ~filters.COMMAND, token_received)],
+            S_TG: [MessageHandler(filters.TEXT & ~filters.COMMAND, tg_received)],
+            S_CHART: [MessageHandler(filters.TEXT & ~filters.COMMAND, chart_received)],
             S_SLOT: [CallbackQueryHandler(slot_chosen)],
             S_HOURS: [CallbackQueryHandler(hours_chosen)],
             S_INVOICE: [
@@ -519,8 +748,10 @@ def build_app():
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("admin", admin))
     application.add_handler(CommandHandler("posttrending", posttrending))
-    application.add_handler(CommandHandler("resettrending", resettrending))
     application.add_handler(CommandHandler("refresh", force_refresh))
+    application.add_handler(CommandHandler("setmsg", setmsg))
+    application.add_handler(CommandHandler("clearmessage", clearmessage))
+    application.add_handler(CommandHandler("setlinks", setlinks))
 
     application.add_handler(conv)
     application.add_handler(CallbackQueryHandler(on_main_buttons))

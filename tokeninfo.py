@@ -89,7 +89,9 @@ def token_card(token_addr: str, tonapi_key: str = "") -> Dict[str, Any]:
         liq = safe_float((p.get("liquidity") or {}).get("usd", 0))
         vol = safe_float((p.get("volume") or {}).get("h24", 0))
         fdv = safe_float(p.get("fdv", 0))
-        chg24 = safe_float(((p.get("priceChange") or {}) if isinstance(p.get("priceChange"), dict) else {}).get("h24", 0))
+
+        pc = (p.get("priceChange") or {})
+        change24h = safe_float(pc.get("h24", 0))
 
         pair_url = p.get("url") or ""
         dex_id = p.get("dexId") or ""
@@ -102,9 +104,9 @@ def token_card(token_addr: str, tonapi_key: str = "") -> Dict[str, Any]:
             "liquidity": liq,
             "volume24h": vol,
             "fdv": fdv,
-            "change24h": chg24,
             "pairUrl": pair_url,
             "dexId": dex_id,
+            "change24h": change24h,
         }
 
     info = tonapi_jetton_info(token_addr, tonapi_key)
@@ -121,7 +123,7 @@ def token_card(token_addr: str, tonapi_key: str = "") -> Dict[str, Any]:
         "liquidity": 0.0,
         "volume24h": 0.0,
         "fdv": 0.0,
-        "change24h": 0.0,
         "pairUrl": "",
         "dexId": "",
+        "change24h": 0.0,
     }

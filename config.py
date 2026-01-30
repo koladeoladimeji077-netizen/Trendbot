@@ -1,42 +1,6 @@
 import os
 
-
-# -------- Helpers --------
-def _clean(s: str) -> str:
-    return (s or "").strip()
-
-
-def _validate_bot_token(token: str) -> None:
-    """Fail fast with a clear message if BOT_TOKEN is wrong.
-
-    Telegram bot tokens look like:
-      123456789:AAxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
-    """
-    t = _clean(token)
-    if not t:
-        raise RuntimeError(
-            "Missing BOT_TOKEN.\n"
-            "Fix: open @BotFather → /mybots → select your bot → API Token → Regenerate, "
-            "then set BOT_TOKEN in Railway/Replit Variables."
-        )
-
-    if ":" not in t:
-        raise RuntimeError(
-            "Invalid BOT_TOKEN format (missing ':').\n"
-            "A valid token looks like: 123456789:AA....\n"
-            "Fix: regenerate your token in @BotFather and paste the full one-line token."
-        )
-
-    left, right = t.split(":", 1)
-    if not left.isdigit() or len(right) < 20:
-        raise RuntimeError(
-            "Invalid BOT_TOKEN format.\n"
-            "Fix: regenerate the token in @BotFather and paste it exactly (no spaces/new lines)."
-        )
-
-
-BOT_TOKEN = _clean(os.getenv("BOT_TOKEN", ""))
-_validate_bot_token(BOT_TOKEN)
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 
 # Trending channel ID (must be numeric like -100xxxxxxxxxx)
 TRENDING_CHANNEL_ID = int(os.getenv("TRENDING_CHANNEL_ID", "0"))
@@ -45,26 +9,36 @@ TRENDING_CHANNEL_ID = int(os.getenv("TRENDING_CHANNEL_ID", "0"))
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 
 # TonAPI key
-TONAPI_KEY = _clean(os.getenv("TONAPI_KEY", ""))
+TONAPI_KEY = os.getenv("TONAPI_KEY", "").strip()
 
 # Payment wallet (TON address)
-RECEIVE_WALLET = _clean(os.getenv("RECEIVE_WALLET", ""))
+RECEIVE_WALLET = os.getenv("RECEIVE_WALLET", "").strip()
 
 # Refresh trending message every N seconds
 REFRESH_SECONDS = int(os.getenv("REFRESH_SECONDS", "20"))
 
+# Leaderboard size (default 10)
+LEADERBOARD_TOP_N = int(os.getenv("LEADERBOARD_TOP_N", "10"))
+
+# Optional: force the bot to EDIT an existing channel message as the leaderboard.
+# Example: 12288 will edit https://t.me/SpyTonTrending/12288
+LEADERBOARD_MESSAGE_ID = int(os.getenv("LEADERBOARD_MESSAGE_ID", "0"))
+
 # Pending invoice expiry (minutes)
 PENDING_EXPIRE_MIN = int(os.getenv("PENDING_EXPIRE_MIN", "20"))
 
-# ✅ Organic must be ONLY TOP 1–10
-ORGANIC_FILL_MAX = int(os.getenv("ORGANIC_FILL_MAX", "10"))
+# ✅ Organic fill (how many organic tokens to consider)
+ORGANIC_FILL_MAX = int(os.getenv("ORGANIC_FILL_MAX", "15"))
 
 # ✅ These usernames MUST NOT contain spaces
-TRENDING_CHANNEL_USERNAME = _clean(os.getenv("TRENDING_CHANNEL_USERNAME", "@SpyTonTrending")).replace(" ", "")
+TRENDING_CHANNEL_USERNAME = os.getenv("TRENDING_CHANNEL_USERNAME", "@SpyTonTrending")
+TRENDING_CHANNEL_USERNAME = TRENDING_CHANNEL_USERNAME.replace(" ", "").strip()
 
-SUPPORT_USERNAME = _clean(os.getenv("SUPPORT_USERNAME", "@SpyTonChat")).replace(" ", "")
+SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "@SpyTonChat")
+SUPPORT_USERNAME = SUPPORT_USERNAME.replace(" ", "").strip()
 
-BOOK_BOT_USERNAME = _clean(os.getenv("BOOK_BOT_USERNAME", "@SpyTonTrendbot")).replace(" ", "")
+BOOK_BOT_USERNAME = os.getenv("BOOK_BOT_USERNAME", "@SpyTonTrendbot")
+BOOK_BOT_USERNAME = BOOK_BOT_USERNAME.replace(" ", "").strip()
 
 # Price table in TON
 PRICE_TABLE = {
@@ -75,6 +49,8 @@ PRICE_TABLE = {
 }
 
 # Hard checks
+if not BOT_TOKEN:
+    raise RuntimeError("Missing BOT_TOKEN")
 if TRENDING_CHANNEL_ID == 0:
     raise RuntimeError("Missing TRENDING_CHANNEL_ID")
 if not RECEIVE_WALLET:

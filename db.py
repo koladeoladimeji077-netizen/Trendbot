@@ -1,189 +1,245 @@
 import sqlite3
 import time
-from typing import Optional, Dict, Any, List
+import random
+from typing import Optional, Dict, Any, List, Tuple, Callable
 
-DB_PATH = "trendbot.db"
+import os
+
+DB_PATH = os.path.join(os.path.dirname(__file__), "trendbot.db")
 
 def now_ts() -> int:
     return int(time.time())
 
-def db():
-    return sqlite3.connect(DB_PATH, check_same_thread=False)
+def _connect() -> sqlite3.Connection:
+    # timeout + WAL greatly reduce "database is locked" under concurrent bot handlers/jobs
+    con = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=30)
+    try:
+        con.execute("PRAGMA journal_mode=WAL;")
+        con.execute("PRAGMA synchronous=NORMAL;")
+        con.execute("PRAGMA busy_timeout=5000;")
+    except Exception:
+        pass
+    return con
+
+def _run_write(fn: Callable[[sqlite3.Connection], None], tries: int = 6) -> None:
+    last_err: Exception | None = None
+    for i in range(tries):
+        con = _connect()
+        try:
+            fn(con)
+            con.commit()
+            con.close()
+            return
+        except sqlite3.OperationalError as e:
+            con.close()
+            last_err = e
+            msg = str(e).lower()
+            if "locked" in msg or "busy" in msg:
+                # small jittered backoff
+                time.sleep(0.15 * (i + 1) + random.random() * 0.15)
+                continue
+            raise
+    if last_err:
+        raise last_err
+
+def _run_read(fn: Callable[[sqlite3.Connection], Any]) -> Any:
+    con = _connect()
+    try:
+        return fn(con)
+    finally:
+        con.close()
 
 def init_db():
-    con = db()
-    cur = con.cursor()
+    def _w(con: sqlite3.Connection):
+        cur = con.cursor()
 
-    cur.execute('''
-    CREATE TABLE IF NOT EXISTS bookings (
-        id TEXT PRIMARY KEY,
-        user_id INTEGER,
-        username TEXT,
-        token_input TEXT,
-        slot_type TEXT,
-        hours INTEGER,
-        price_ton REAL,
-        memo TEXT,
-        status TEXT,
-        created_at INTEGER,
-        start_at INTEGER,
-        end_at INTEGER,
-        paid_tx_hash TEXT
-    )
-    ''')
+        cur.execute('''
+        CREATE TABLE IF NOT EXISTS bookings (
+            id TEXT PRIMARY KEY,
+            user_id INTEGER,
+            username TEXT,
+            token_input TEXT,
+            telegram_link TEXT,
+            chart_link TEXT,
+            slot_type TEXT,
+            hours INTEGER,
+            price_ton REAL,
+            memo TEXT,
+            status TEXT,
+            created_at INTEGER,
+            start_at INTEGER,
+            end_at INTEGER,
+            paid_tx_hash TEXT
+        )
+        ''')
 
-    # Used to store the one trending message id
-    cur.execute('''
-    CREATE TABLE IF NOT EXISTS meta (
-        k TEXT PRIMARY KEY,
-        v TEXT
-    )
-    ''')
+        # Simple migration: add missing columns if the DB already exists.
+        try:
+            cur.execute("PRAGMA table_info(bookings)")
+            cols = set([r[1] for r in (cur.fetchall() or [])])
+            if "telegram_link" not in cols:
+                cur.execute("ALTER TABLE bookings ADD COLUMN telegram_link TEXT")
+            if "chart_link" not in cols:
+                cur.execute("ALTER TABLE bookings ADD COLUMN chart_link TEXT")
+        except Exception:
+            pass
 
-    con.commit()
-    con.close()
+        cur.execute('''
+        CREATE TABLE IF NOT EXISTS meta (
+            k TEXT PRIMARY KEY,
+            v TEXT
+        )
+        ''')
+    _run_write(_w)
 
 def set_meta(k: str, v: str):
-    con = db()
-    cur = con.cursor()
-    cur.execute("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)", (k, v))
-    con.commit()
-    con.close()
+    def _w(con: sqlite3.Connection):
+        cur = con.cursor()
+        cur.execute("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)", (k, v))
+    _run_write(_w)
 
 def get_meta(k: str) -> Optional[str]:
-    con = db()
-    cur = con.cursor()
-    cur.execute("SELECT v FROM meta WHERE k=?", (k,))
-    row = cur.fetchone()
-    con.close()
-    return row[0] if row else None
+    def _r(con: sqlite3.Connection):
+        cur = con.cursor()
+        cur.execute("SELECT v FROM meta WHERE k=?", (k,))
+        row = cur.fetchone()
+        return row[0] if row else None
+    return _run_read(_r)
 
 def create_booking(b: Dict[str, Any]):
-    con = db()
-    cur = con.cursor()
-    cur.execute('''
-    INSERT INTO bookings(
-        id,user_id,username,token_input,slot_type,hours,price_ton,memo,status,
-        created_at,start_at,end_at,paid_tx_hash
-    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
-    ''', (
-        b["id"], b["user_id"], b["username"], b["token_input"],
-        b["slot_type"], b["hours"], b["price_ton"], b["memo"],
-        b["status"], b["created_at"], b.get("start_at", 0), b.get("end_at", 0),
-        b.get("paid_tx_hash", "")
-    ))
-    con.commit()
-    con.close()
+    def _w(con: sqlite3.Connection):
+        cur = con.cursor()
+        cur.execute('''
+        INSERT INTO bookings(
+            id,user_id,username,token_input,telegram_link,chart_link,slot_type,hours,price_ton,memo,status,
+            created_at,start_at,end_at,paid_tx_hash
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ''', (
+            b["id"], b["user_id"], b["username"], b["token_input"],
+            b.get("telegram_link", "") or "",
+            b.get("chart_link", "") or "",
+            b["slot_type"], b["hours"], b["price_ton"], b["memo"],
+            b["status"], b["created_at"], b.get("start_at", 0), b.get("end_at", 0),
+            b.get("paid_tx_hash", "")
+        ))
+    _run_write(_w)
 
 def get_booking(booking_id: str) -> Optional[Dict[str, Any]]:
-    con = db()
-    cur = con.cursor()
-    cur.execute("SELECT * FROM bookings WHERE id=?", (booking_id,))
-    row = cur.fetchone()
-    con.close()
-    if not row:
-        return None
     cols = [
-        "id","user_id","username","token_input","slot_type","hours","price_ton","memo",
+        "id","user_id","username","token_input","telegram_link","chart_link","slot_type","hours","price_ton","memo",
         "status","created_at","start_at","end_at","paid_tx_hash"
     ]
-    return dict(zip(cols, row))
+    def _r(con: sqlite3.Connection):
+        cur = con.cursor()
+        cur.execute("SELECT * FROM bookings WHERE id=?", (booking_id,))
+        row = cur.fetchone()
+        return dict(zip(cols, row)) if row else None
+    return _run_read(_r)
 
 def update_booking_status(booking_id: str, status: str, start_at: int = 0, end_at: int = 0, tx_hash: str = ""):
-    con = db()
-    cur = con.cursor()
-    cur.execute('''
-        UPDATE bookings
-        SET status=?, start_at=?, end_at=?, paid_tx_hash=?
-        WHERE id=?
-    ''', (status, start_at, end_at, tx_hash, booking_id))
-    con.commit()
-    con.close()
+    def _w(con: sqlite3.Connection):
+        cur = con.cursor()
+        cur.execute('''
+            UPDATE bookings
+            SET status=?, start_at=?, end_at=?, paid_tx_hash=?
+            WHERE id=?
+        ''', (status, start_at, end_at, tx_hash, booking_id))
+    _run_write(_w)
+
+
+def update_links_for_token(token_input: str, telegram_link: str = "", chart_link: str = ""):
+    """Update stored links for all ACTIVE/PENDING bookings of a token."""
+    def _w(con: sqlite3.Connection):
+        cur = con.cursor()
+        cur.execute(
+            """
+            UPDATE bookings
+            SET telegram_link=?, chart_link=?
+            WHERE token_input=? AND status IN ('ACTIVE','PENDING')
+            """,
+            (telegram_link or "", chart_link or "", token_input),
+        )
+    _run_write(_w)
 
 def list_active_bookings() -> List[Dict[str, Any]]:
-    con = db()
-    cur = con.cursor()
-    cur.execute("SELECT * FROM bookings WHERE status='ACTIVE' ORDER BY start_at ASC")
-    rows = cur.fetchall()
-    con.close()
-
     cols = [
-        "id","user_id","username","token_input","slot_type","hours","price_ton","memo",
+        "id","user_id","username","token_input","telegram_link","chart_link","slot_type","hours","price_ton","memo",
         "status","created_at","start_at","end_at","paid_tx_hash"
     ]
-    return [dict(zip(cols, r)) for r in rows]
+    def _r(con: sqlite3.Connection):
+        cur = con.cursor()
+        cur.execute("SELECT * FROM bookings WHERE status='ACTIVE' ORDER BY start_at ASC")
+        rows = cur.fetchall()
+        return [dict(zip(cols, r)) for r in rows]
+    return _run_read(_r)
 
 def expire_active_bookings():
     t = now_ts()
-    con = db()
-    cur = con.cursor()
-    cur.execute('''
-        UPDATE bookings
-        SET status='EXPIRED'
-        WHERE status='ACTIVE' AND end_at > 0 AND end_at <= ?
-    ''', (t,))
-    con.commit()
-    con.close()
+    def _w(con: sqlite3.Connection):
+        cur = con.cursor()
+        cur.execute('''
+            UPDATE bookings
+            SET status='EXPIRED'
+            WHERE status='ACTIVE' AND end_at > 0 AND end_at <= ?
+        ''', (t,))
+    _run_write(_w)
 
 def expire_pending_bookings(expire_seconds: int):
     t = now_ts()
-    con = db()
-    cur = con.cursor()
-    cur.execute('''
-        UPDATE bookings
-        SET status='CANCELLED'
-        WHERE status='PENDING' AND created_at <= ?
-    ''', (t - expire_seconds,))
-    con.commit()
-    con.close()
+    def _w(con: sqlite3.Connection):
+        cur = con.cursor()
+        cur.execute('''
+            UPDATE bookings
+            SET status='CANCELLED'
+            WHERE status='PENDING' AND created_at <= ?
+        ''', (t - expire_seconds,))
+    _run_write(_w)
 
 def list_pending_by_user(user_id: int) -> List[Dict[str, Any]]:
-    con = db()
-    cur = con.cursor()
-    cur.execute('''
-        SELECT * FROM bookings
-        WHERE user_id=? AND status='PENDING'
-        ORDER BY created_at DESC LIMIT 5
-    ''', (user_id,))
-    rows = cur.fetchall()
-    con.close()
-
     cols = [
-        "id","user_id","username","token_input","slot_type","hours","price_ton","memo",
+        "id","user_id","username","token_input","telegram_link","chart_link","slot_type","hours","price_ton","memo",
         "status","created_at","start_at","end_at","paid_tx_hash"
     ]
-    return [dict(zip(cols, r)) for r in rows]
+    def _r(con: sqlite3.Connection):
+        cur = con.cursor()
+        cur.execute('''
+            SELECT * FROM bookings
+            WHERE user_id=? AND status='PENDING'
+            ORDER BY created_at DESC LIMIT 5
+        ''', (user_id,))
+        rows = cur.fetchall()
+        return [dict(zip(cols, r)) for r in rows]
+    return _run_read(_r)
 
 # -----------------------------
 # SLOT LOCKING HELPERS ✅
 # -----------------------------
 def count_locked(slot_type: str) -> int:
     """Locked = ACTIVE + PENDING"""
-    con = db()
-    cur = con.cursor()
-    cur.execute('''
-        SELECT COUNT(*)
-        FROM bookings
-        WHERE slot_type=? AND status IN ('ACTIVE','PENDING')
-    ''', (slot_type,))
-    n = int(cur.fetchone()[0] or 0)
-    con.close()
-    return n
+    def _r(con: sqlite3.Connection):
+        cur = con.cursor()
+        cur.execute('''
+            SELECT COUNT(*)
+            FROM bookings
+            WHERE slot_type=? AND status IN ('ACTIVE','PENDING')
+        ''', (slot_type,))
+        return int(cur.fetchone()[0] or 0)
+    return _run_read(_r)
 
 def earliest_unlock(slot_type: str) -> Optional[int]:
     """When next slot frees (earliest ACTIVE end_at)"""
-    con = db()
-    cur = con.cursor()
-    cur.execute('''
-        SELECT MIN(end_at)
-        FROM bookings
-        WHERE slot_type=? AND status='ACTIVE' AND end_at > 0
-    ''', (slot_type,))
-    row = cur.fetchone()
-    con.close()
-    if not row or not row[0]:
-        return None
-    return int(row[0])
+    def _r(con: sqlite3.Connection):
+        cur = con.cursor()
+        cur.execute('''
+            SELECT MIN(end_at)
+            FROM bookings
+            WHERE slot_type=? AND status='ACTIVE' AND end_at > 0
+        ''', (slot_type,))
+        row = cur.fetchone()
+        if not row or not row[0]:
+            return None
+        return int(row[0])
+    return _run_read(_r)
 
 def fmt_wait(end_at: int) -> str:
     s = max(0, end_at - now_ts())
