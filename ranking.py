@@ -88,22 +88,63 @@ def build_trending_message(
     paid_any  = _sort_by_volume(paid_any,  info_cache, tonapi_key)
     organic   = _sort_by_volume(organic,   info_cache, tonapi_key)
 
+    # --- Fixed slot support ---
+    # If a booking has slot_no (1..top_n), place it at that exact rank.
+    fixed_slots: dict[int, Dict[str, Any]] = {}
+    for it in (paid_top3 + paid_top10 + paid_any):
+        try:
+            sn = int(it.get("slot_no") or 0)
+        except Exception:
+            sn = 0
+        if 1 <= sn <= top_n:
+            # If conflict, prefer the newest start_at (admin should avoid conflicts anyway).
+            prev = fixed_slots.get(sn)
+            if not prev or int(it.get("start_at") or 0) >= int(prev.get("start_at") or 0):
+                fixed_slots[sn] = it
+
     ordered: List[Dict[str, Any]] = []
     seen = set()
 
-    # Fill ranks
-    _append_unique(ordered, paid_top3, seen, 3)
-    if len(ordered) < 3:
-        _append_unique(ordered, paid_top10, seen, 3)
-    if len(ordered) < 3:
-        _append_unique(ordered, paid_any, seen, 3)
-    if len(ordered) < 3:
-        _append_unique(ordered, organic, seen, 3)
+    # Pre-fill fixed slots into an array so we can fill remaining positions cleanly.
+    final_slots: List[Dict[str, Any] | None] = [None] * top_n
+    for sn, it in fixed_slots.items():
+        token = it.get("token_input") or ""
+        if not token:
+            continue
+        final_slots[sn - 1] = it
+        seen.add(token)
 
-    # Fill up to top_n
-    _append_unique(ordered, paid_top10, seen, top_n)
-    _append_unique(ordered, paid_any,  seen, top_n)
-    _append_unique(ordered, organic,   seen, top_n)
+    # Build a candidate stream in the same priority order as before.
+    candidates: List[Dict[str, Any]] = []
+    _append_unique(candidates, paid_top3, set(), 10_000)
+    _append_unique(candidates, paid_top10, set([c.get("token_input") for c in candidates]), 10_000)
+    _append_unique(candidates, paid_any, set([c.get("token_input") for c in candidates]), 10_000)
+    _append_unique(candidates, organic, set([c.get("token_input") for c in candidates]), 10_000)
+
+    # Fill empty slots sequentially.
+    ci = 0
+    for i in range(top_n):
+        if final_slots[i] is not None:
+            continue
+        while ci < len(candidates):
+            it = candidates[ci]
+            ci += 1
+            token = it.get("token_input") or ""
+            if not token or token in seen:
+                continue
+            # Respect fixed slots: if item has slot_no, skip here (it will be handled already).
+            try:
+                sn = int(it.get("slot_no") or 0)
+            except Exception:
+                sn = 0
+            if 1 <= sn <= top_n:
+                continue
+            final_slots[i] = it
+            seen.add(token)
+            break
+
+    # Convert to ordered list (drop Nones)
+    ordered = [it for it in final_slots if it is not None]
 
     # Header (channel name + handle link)
     lines: List[str] = []

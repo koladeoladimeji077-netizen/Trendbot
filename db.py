@@ -62,6 +62,7 @@ def init_db():
             telegram_link TEXT,
             chart_link TEXT,
             slot_type TEXT,
+            slot_no INTEGER,
             hours INTEGER,
             price_ton REAL,
             memo TEXT,
@@ -81,6 +82,8 @@ def init_db():
                 cur.execute("ALTER TABLE bookings ADD COLUMN telegram_link TEXT")
             if "chart_link" not in cols:
                 cur.execute("ALTER TABLE bookings ADD COLUMN chart_link TEXT")
+            if "slot_no" not in cols:
+                cur.execute("ALTER TABLE bookings ADD COLUMN slot_no INTEGER")
         except Exception:
             pass
 
@@ -111,14 +114,14 @@ def create_booking(b: Dict[str, Any]):
         cur = con.cursor()
         cur.execute('''
         INSERT INTO bookings(
-            id,user_id,username,token_input,telegram_link,chart_link,slot_type,hours,price_ton,memo,status,
+            id,user_id,username,token_input,telegram_link,chart_link,slot_type,slot_no,hours,price_ton,memo,status,
             created_at,start_at,end_at,paid_tx_hash
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ''', (
             b["id"], b["user_id"], b["username"], b["token_input"],
             b.get("telegram_link", "") or "",
             b.get("chart_link", "") or "",
-            b["slot_type"], b["hours"], b["price_ton"], b["memo"],
+            b["slot_type"], int(b.get("slot_no", 0) or 0), b["hours"], b["price_ton"], b["memo"],
             b["status"], b["created_at"], b.get("start_at", 0), b.get("end_at", 0),
             b.get("paid_tx_hash", "")
         ))
@@ -126,7 +129,7 @@ def create_booking(b: Dict[str, Any]):
 
 def get_booking(booking_id: str) -> Optional[Dict[str, Any]]:
     cols = [
-        "id","user_id","username","token_input","telegram_link","chart_link","slot_type","hours","price_ton","memo",
+        "id","user_id","username","token_input","telegram_link","chart_link","slot_type","slot_no","hours","price_ton","memo",
         "status","created_at","start_at","end_at","paid_tx_hash"
     ]
     def _r(con: sqlite3.Connection):
@@ -163,7 +166,7 @@ def update_links_for_token(token_input: str, telegram_link: str = "", chart_link
 
 def list_active_bookings() -> List[Dict[str, Any]]:
     cols = [
-        "id","user_id","username","token_input","telegram_link","chart_link","slot_type","hours","price_ton","memo",
+        "id","user_id","username","token_input","telegram_link","chart_link","slot_type","slot_no","hours","price_ton","memo",
         "status","created_at","start_at","end_at","paid_tx_hash"
     ]
     def _r(con: sqlite3.Connection):
@@ -197,7 +200,7 @@ def expire_pending_bookings(expire_seconds: int):
 
 def list_pending_by_user(user_id: int) -> List[Dict[str, Any]]:
     cols = [
-        "id","user_id","username","token_input","telegram_link","chart_link","slot_type","hours","price_ton","memo",
+        "id","user_id","username","token_input","telegram_link","chart_link","slot_type","slot_no","hours","price_ton","memo",
         "status","created_at","start_at","end_at","paid_tx_hash"
     ]
     def _r(con: sqlite3.Connection):
@@ -210,6 +213,48 @@ def list_pending_by_user(user_id: int) -> List[Dict[str, Any]]:
         rows = cur.fetchall()
         return [dict(zip(cols, r)) for r in rows]
     return _run_read(_r)
+
+
+def get_locked_by_slot(slot_no: int) -> Optional[Dict[str, Any]]:
+    """Return ACTIVE/PENDING booking occupying a fixed slot_no."""
+    cols = [
+        "id","user_id","username","token_input","telegram_link","chart_link","slot_type","slot_no","hours","price_ton","memo",
+        "status","created_at","start_at","end_at","paid_tx_hash"
+    ]
+    def _r(con: sqlite3.Connection):
+        cur = con.cursor()
+        cur.execute(
+            """
+            SELECT * FROM bookings
+            WHERE slot_no=? AND status IN ('ACTIVE','PENDING')
+            ORDER BY start_at DESC LIMIT 1
+            """,
+            (int(slot_no),),
+        )
+        row = cur.fetchone()
+        return dict(zip(cols, row)) if row else None
+    return _run_read(_r)
+
+
+def update_booking_times(booking_id: str, start_at: int, end_at: int):
+    def _w(con: sqlite3.Connection):
+        cur = con.cursor()
+        cur.execute(
+            """
+            UPDATE bookings
+            SET start_at=?, end_at=?, status='ACTIVE'
+            WHERE id=?
+            """,
+            (int(start_at), int(end_at), booking_id),
+        )
+    _run_write(_w)
+
+
+def expire_booking(booking_id: str):
+    def _w(con: sqlite3.Connection):
+        cur = con.cursor()
+        cur.execute("UPDATE bookings SET status='EXPIRED' WHERE id=?", (booking_id,))
+    _run_write(_w)
 
 # -----------------------------
 # SLOT LOCKING HELPERS ✅

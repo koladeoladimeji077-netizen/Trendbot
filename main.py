@@ -19,6 +19,7 @@ import uuid
 import threading
 import asyncio
 import hashlib
+import datetime
 
 from flask import Flask
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -66,6 +67,9 @@ from db import (
     earliest_unlock,
     fmt_wait,
     update_links_for_token,
+    get_locked_by_slot,
+    update_booking_times,
+    expire_booking,
 )
 
 from tonapi import find_payment_tx
@@ -189,9 +193,242 @@ async def admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "🛠 <b>Admin Panel</b>\n\n"
         "/posttrending — create trending message\n"
-        "/refresh — force refresh now",
+        "/refresh — force refresh now\n"
+        "\n"
+        "Manual override (no-memo payments):\n"
+        "/admin_addslot <slot#> <token> [symbol] <hours> <tg|skip> <chart|skip>\n"
+        "/admin_addslot_at <slot#> <token> [symbol] <hours> <start_utc_iso> <tg|skip> <chart|skip>\n"
+        "/admin_extendslot <slot#> <hours>\n"
+        "/admin_forceslot <slot#> <token> [symbol] <hours> <tg|skip> <chart|skip>",
         parse_mode="HTML"
     )
+
+def _parse_start_iso(s: str) -> int:
+    """Parse ISO string like 2026-01-30T01:13:00Z into unix ts (UTC)."""
+    s = (s or "").strip()
+    if not s:
+        return 0
+    # Accept trailing Z
+    if s.endswith("Z"):
+        s2 = s[:-1]
+        dt = datetime.datetime.fromisoformat(s2)
+        return int(dt.replace(tzinfo=datetime.timezone.utc).timestamp())
+    # If timezone provided, respect; else treat as UTC
+    dt = datetime.datetime.fromisoformat(s)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return int(dt.timestamp())
+
+def _infer_slot_type(slot_no: int) -> str:
+    return "TOP3" if int(slot_no) <= 3 else "TOP10"
+
+def _parse_admin_add_args(args: list[str]):
+    """Supports:
+    /admin_addslot <slot> <token> <hours> <tg> <chart>
+    /admin_addslot <slot> <token> <symbol> <hours> <tg> <chart>
+    Returns (slot_no, token, hours, tg_raw, chart_raw).
+    """
+    if len(args) < 5:
+        return None
+    slot_no = int(args[0])
+    token = args[1]
+
+    # If args[2] is hours, then no symbol. Otherwise symbol is present.
+    if args[2].isdigit():
+        hours = int(args[2])
+        tg_raw = args[3]
+        chart_raw = args[4] if len(args) >= 5 else "skip"
+        return slot_no, token, hours, tg_raw, chart_raw
+
+    # Has symbol
+    if len(args) < 6 or not args[3].isdigit():
+        return None
+    hours = int(args[3])
+    tg_raw = args[4]
+    chart_raw = args[5] if len(args) >= 6 else "skip"
+    return slot_no, token, hours, tg_raw, chart_raw
+
+async def _admin_addslot_common(update: Update, context: ContextTypes.DEFAULT_TYPE, *, force: bool = False, start_at: int = 0):
+    if not is_admin(update.effective_user.id):
+        return
+    if not context.args:
+        await update.message.reply_text(
+            "Usage:\n"
+            "/admin_addslot <slot#> <token> [symbol] <hours> <tg|skip> <chart|skip>"
+        )
+        return
+
+    try:
+        parsed = _parse_admin_add_args(context.args)
+    except Exception:
+        parsed = None
+    if not parsed:
+        await update.message.reply_text(
+            "❌ Invalid format.\n"
+            "Try:\n"
+            "/admin_addslot 3 EQ... OTON 12 https://t.me/... https://dexscreener.com/...\n"
+            "or:\n"
+            "/admin_addslot 3 EQ... 12 https://t.me/... skip"
+        )
+        return
+
+    slot_no, token, hours, tg_raw, chart_raw = parsed
+    if slot_no < 1 or slot_no > int(LEADERBOARD_TOP_N or 10):
+        await update.message.reply_text(f"❌ Slot must be between 1 and {int(LEADERBOARD_TOP_N or 10)}")
+        return
+    if hours <= 0:
+        await update.message.reply_text("❌ Hours must be > 0")
+        return
+
+    tg = _normalize_tg_link(tg_raw)
+    chart = _normalize_url(chart_raw)
+    if tg_raw.lower() != "skip" and not tg:
+        await update.message.reply_text("❌ Invalid TG link. Use https://t.me/... or 'skip'.")
+        return
+    if chart_raw.lower() != "skip" and not chart:
+        await update.message.reply_text("❌ Invalid chart link. Use https://... or 'skip'.")
+        return
+
+    locked = get_locked_by_slot(slot_no)
+    if locked and not force:
+        await update.message.reply_text(
+            f"⚠️ Slot #{slot_no} is already occupied by {locked.get('token_input','?')} (status {locked.get('status')}).\n"
+            f"Use /admin_forceslot {slot_no} ... to replace it."
+        )
+        return
+    if locked and force:
+        try:
+            expire_booking(locked["id"])
+        except Exception as e:
+            print("expire_booking failed:", e)
+
+    if start_at <= 0:
+        start_at = now_ts()
+    end_at = start_at + (hours * 3600)
+
+    slot_type = _infer_slot_type(slot_no)
+
+    # If chart skipped, try auto from token_card
+    if not chart:
+        try:
+            info = await asyncio.to_thread(token_card, token, TONAPI_KEY)
+            chart = (info.get("pairUrl") or "").strip()
+        except Exception:
+            chart = ""
+
+    booking_id = str(uuid.uuid4())
+    create_booking({
+        "id": booking_id,
+        "user_id": ADMIN_ID,
+        "username": "admin",
+        "token_input": token,
+        "telegram_link": tg or "",
+        "chart_link": chart or "",
+        "slot_type": slot_type,
+        "slot_no": int(slot_no),
+        "hours": int(hours),
+        "price_ton": 0.0,
+        "memo": "MANUAL",
+        "status": "ACTIVE",
+        "created_at": now_ts(),
+        "start_at": int(start_at),
+        "end_at": int(end_at),
+        "paid_tx_hash": "MANUAL",
+    })
+
+    try:
+        async with REFRESH_LOCK:
+            await refresh_trending(context.application)
+    except Exception as e:
+        print("refresh after admin_addslot failed:", e)
+
+    await update.message.reply_text(
+        f"✅ Added token to slot #{slot_no} for {hours}h (manual).\nBooking id: {booking_id}"
+    )
+
+async def admin_addslot(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _admin_addslot_common(update, context, force=False, start_at=0)
+
+async def admin_forceslot(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _admin_addslot_common(update, context, force=True, start_at=0)
+
+async def admin_addslot_at(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    # Format: /admin_addslot_at <slot> <token> [symbol] <hours> <start_utc_iso> <tg> <chart>
+    if not context.args or len(context.args) < 6:
+        await update.message.reply_text(
+            "Usage:\n/admin_addslot_at <slot#> <token> [symbol] <hours> <start_utc_iso> <tg|skip> <chart|skip>\n"
+            "Example:\n/admin_addslot_at 3 EQ... OTON 12 2026-01-30T01:13:00Z https://t.me/... https://dexscreener.com/..."
+        )
+        return
+
+    # Try parse with/without symbol.
+    try:
+        slot_no = int(context.args[0])
+        token = context.args[1]
+        # detect if symbol present
+        if context.args[2].isdigit():
+            hours = int(context.args[2])
+            start_iso = context.args[3]
+            tg_raw = context.args[4]
+            chart_raw = context.args[5] if len(context.args) >= 6 else "skip"
+        else:
+            if len(context.args) < 7 or not context.args[3].isdigit():
+                raise ValueError("bad args")
+            hours = int(context.args[3])
+            start_iso = context.args[4]
+            tg_raw = context.args[5]
+            chart_raw = context.args[6] if len(context.args) >= 7 else "skip"
+    except Exception:
+        await update.message.reply_text("❌ Invalid format. See /admin for examples.")
+        return
+
+    start_at = 0
+    try:
+        start_at = _parse_start_iso(start_iso)
+    except Exception:
+        start_at = 0
+    if start_at <= 0:
+        await update.message.reply_text("❌ Invalid start time. Use ISO like 2026-01-30T01:13:00Z")
+        return
+
+    # Reuse common logic by rebuilding args without start
+    context.args = [str(slot_no), token, str(hours), tg_raw, chart_raw]
+    await _admin_addslot_common(update, context, force=False, start_at=start_at)
+
+async def admin_extendslot(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    if not context.args or len(context.args) < 2:
+        await update.message.reply_text("Usage: /admin_extendslot <slot#> <hours>")
+        return
+    try:
+        slot_no = int(context.args[0])
+        add_h = int(context.args[1])
+    except Exception:
+        await update.message.reply_text("❌ Invalid numbers.")
+        return
+    if add_h <= 0:
+        await update.message.reply_text("❌ Hours must be > 0")
+        return
+    b = get_locked_by_slot(slot_no)
+    if not b or b.get("status") != "ACTIVE":
+        await update.message.reply_text(f"❌ No ACTIVE booking found in slot #{slot_no}.")
+        return
+    new_end = int(b.get("end_at") or now_ts()) + (add_h * 3600)
+    try:
+        update_booking_times(b["id"], int(b.get("start_at") or now_ts()), new_end)
+    except Exception as e:
+        print("update_booking_times failed:", e)
+        await update.message.reply_text("❌ Failed to extend (db). Try again.")
+        return
+    try:
+        async with REFRESH_LOCK:
+            await refresh_trending(context.application)
+    except Exception as e:
+        print("refresh after extend failed:", e)
+    await update.message.reply_text(f"✅ Extended slot #{slot_no} by {add_h}h.")
 
 async def on_main_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -752,6 +989,12 @@ def build_app():
     application.add_handler(CommandHandler("setmsg", setmsg))
     application.add_handler(CommandHandler("clearmessage", clearmessage))
     application.add_handler(CommandHandler("setlinks", setlinks))
+
+    # Manual override commands (owner only)
+    application.add_handler(CommandHandler("admin_addslot", admin_addslot))
+    application.add_handler(CommandHandler("admin_forceslot", admin_forceslot))
+    application.add_handler(CommandHandler("admin_addslot_at", admin_addslot_at))
+    application.add_handler(CommandHandler("admin_extendslot", admin_extendslot))
 
     application.add_handler(conv)
     application.add_handler(CallbackQueryHandler(on_main_buttons))
