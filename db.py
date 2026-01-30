@@ -134,7 +134,21 @@ def get_booking(booking_id: str) -> Optional[Dict[str, Any]]:
     ]
     def _r(con: sqlite3.Connection):
         cur = con.cursor()
-        cur.execute("SELECT * FROM bookings WHERE id=?", (booking_id,))
+        # IMPORTANT: never use SELECT * here. Older DBs may have different column order
+        # (e.g., telegram_link/chart_link added later), which breaks dict(zip(...)).
+        cur.execute(
+            """
+            SELECT
+              id,user_id,username,token_input,
+              COALESCE(telegram_link,''),
+              COALESCE(chart_link,''),
+              slot_type,slot_no,hours,price_ton,memo,
+              status,created_at,start_at,end_at,paid_tx_hash
+            FROM bookings
+            WHERE id=?
+            """,
+            (booking_id,),
+        )
         row = cur.fetchone()
         return dict(zip(cols, row)) if row else None
     return _run_read(_r)
@@ -171,7 +185,19 @@ def list_active_bookings() -> List[Dict[str, Any]]:
     ]
     def _r(con: sqlite3.Connection):
         cur = con.cursor()
-        cur.execute("SELECT * FROM bookings WHERE status='ACTIVE' ORDER BY start_at ASC")
+        cur.execute(
+            """
+            SELECT
+              id,user_id,username,token_input,
+              COALESCE(telegram_link,''),
+              COALESCE(chart_link,''),
+              slot_type,slot_no,hours,price_ton,memo,
+              status,created_at,start_at,end_at,paid_tx_hash
+            FROM bookings
+            WHERE status='ACTIVE'
+            ORDER BY start_at ASC
+            """
+        )
         rows = cur.fetchall()
         return [dict(zip(cols, r)) for r in rows]
     return _run_read(_r)
@@ -206,7 +232,13 @@ def list_pending_by_user(user_id: int) -> List[Dict[str, Any]]:
     def _r(con: sqlite3.Connection):
         cur = con.cursor()
         cur.execute('''
-            SELECT * FROM bookings
+            SELECT
+              id,user_id,username,token_input,
+              COALESCE(telegram_link,''),
+              COALESCE(chart_link,''),
+              slot_type,slot_no,hours,price_ton,memo,
+              status,created_at,start_at,end_at,paid_tx_hash
+            FROM bookings
             WHERE user_id=? AND status='PENDING'
             ORDER BY created_at DESC LIMIT 5
         ''', (user_id,))
@@ -225,7 +257,13 @@ def get_locked_by_slot(slot_no: int) -> Optional[Dict[str, Any]]:
         cur = con.cursor()
         cur.execute(
             """
-            SELECT * FROM bookings
+            SELECT
+              id,user_id,username,token_input,
+              COALESCE(telegram_link,''),
+              COALESCE(chart_link,''),
+              slot_type,slot_no,hours,price_ton,memo,
+              status,created_at,start_at,end_at,paid_tx_hash
+            FROM bookings
             WHERE slot_no=? AND status IN ('ACTIVE','PENDING')
             ORDER BY start_at DESC LIMIT 1
             """,
