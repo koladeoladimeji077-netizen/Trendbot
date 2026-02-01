@@ -42,10 +42,10 @@ BOOK_BOT_USERNAME = BOOK_BOT_USERNAME.replace(" ", "").strip()
 
 # Price table in TON
 PRICE_TABLE = {
-    # ✅ Reduced prices
-    "TOP3":  {2: 5, 4: 10, 8: 15, 24: 25},
-    "TOP10": {2: 3, 4: 6, 8: 10, 24: 18},
-    "ANY":   {2: 2, 4: 4, 8: 7, 24: 12},
+    # ✅ Updated prices
+    "TOP3":  {2: 7, 4: 14, 8: 21, 24: 35},
+    "TOP10": {2: 5, 4: 10, 8: 17, 24: 30},
+    "ANY":   {2: 3, 4: 6, 8: 11, 24: 18},
 }
 
 # Hard checks
