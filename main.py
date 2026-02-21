@@ -852,6 +852,20 @@ async def ensure_trending_message(app_: Application):
             set_meta("trending_last_hash", "")
             return int(LEADERBOARD_MESSAGE_ID)
 
+
+        # Auto-reuse the currently pinned message if present (so we EDIT it instead of posting new ones).
+        # This fixes "spam" where the bot keeps creating new leaderboard messages.
+        try:
+            chat = await app_.bot.get_chat(TRENDING_CHANNEL_ID)
+            pinned = getattr(chat, "pinned_message", None)
+            if pinned and getattr(pinned, "message_id", None):
+                set_meta("trending_message_id", str(pinned.message_id))
+                # Reset hash so first edit always happens
+                set_meta("trending_last_hash", "")
+                return int(pinned.message_id)
+        except Exception:
+            pass
+
         sent = await app_.bot.send_message(
             chat_id=TRENDING_CHANNEL_ID,
             text="📌 <b>SpyTON Trending</b>\n\nInitializing...",
