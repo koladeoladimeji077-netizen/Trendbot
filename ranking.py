@@ -28,12 +28,22 @@ def _time_left(end_at: int) -> str:
     return f"{h}h {m}m"
 
 def _rank_prefix(rank: int) -> str:
-    """Prefix that mimics the boxed rank style in the reference screenshot."""
-    if rank <= 3:
-        return f"🟥{rank}🟥"
-    if rank <= 10:
-        return f"⬛️{rank}⬛️"
-    return f"🟩{rank}🟩"
+    """Compact rank prefix like the clean numbered style in the screenshot (no boxes)."""
+    nums = {
+        1: "1️⃣",
+        2: "2️⃣",
+        3: "3️⃣",
+        4: "4️⃣",
+        5: "5️⃣",
+        6: "6️⃣",
+        7: "7️⃣",
+        8: "8️⃣",
+        9: "9️⃣",
+        10: "🔟",
+    }
+    return nums.get(rank, f"{rank}.")
+
+
 def _score_volume(item: Dict[str, Any], info_cache: dict, tonapi_key: str) -> float:
     token = item.get("token_input") or ""
     if token and token not in info_cache:
@@ -155,8 +165,8 @@ def build_trending_message(
     lines.append(f"🔴 <a href='{html_escape(trending_url)}'>{html_escape(handle) if handle else html_escape(trending_url)}</a>")
     lines.append("")
 
-    # Separator line similar to the screenshot
-    sep = "────────────────────"
+    # Separator line similar to the screenshot (keeps message short)
+    sep = "------------------------------"
 
     max_rank = min(top_n, len(ordered))
     for i in range(max_rank):
@@ -168,9 +178,8 @@ def build_trending_message(
         info = info_cache.get(token, {}) or {}
 
         sym = html_escape(info.get("symbol", "???") or "???")
-        vol = float(info.get("volume24h", it.get("volume24h", 0) or 0) or 0)
         prefix = _rank_prefix(rank)
-        # The reference uses simple symbol + % change, no extra timer text.
+        # The reference uses simple symbol + % change.
         chg = float(info.get("change24h", 0) or 0)
         # Match compact style like “-6%” / “+2%”
         chg_txt = f"{chg:+.0f}%" if abs(chg) >= 1 else f"{chg:+.1f}%"
@@ -185,19 +194,19 @@ def build_trending_message(
         else:
             sym_html = f"<b>${sym}</b>"
 
-        extra_links = []
+        # Keep each token on ONE line so the leaderboard is not too long.
+        # Show a compact Chart link, and show TG link ONLY when it exists (paid tokens).
+        links_inline = []
         if chart_url:
-            extra_links.append(f"<a href='{html_escape(chart_url)}'>📈 Chart</a>")
+            links_inline.append(f"<a href='{html_escape(chart_url)}'>Chart</a>")
         if tg_url:
-            extra_links.append(f"<a href='{html_escape(tg_url)}'>💬 TG</a>")
+            links_inline.append(f"<a href='{html_escape(tg_url)}'>TG</a>")
+        links_txt = " | ".join(links_inline)
+        links_txt = f" {links_txt}" if links_txt else ""
+        lines.append(f"{prefix} - {sym_html} | {html_escape(chg_txt)}{links_txt}")
 
-        if extra_links:
-            links_txt = " | ".join(extra_links)
-            lines.append(f"{prefix} - {sym_html} {html_escape(chg_txt)}\n{links_txt}")
-        else:
-            lines.append(f"{prefix} - {sym_html} {html_escape(chg_txt)}")
-
-        if rank == 3 or rank == 10:
+        # Only one separator after top-3 (the screenshot style)
+        if rank == 3:
             lines.append(sep)
 
     if max_rank == 0:

@@ -166,6 +166,84 @@ def kb_invoice(booking_id: str):
 def escape_html(s: str) -> str:
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
+
+def fmt_time_left(end_at: int) -> str:
+    """Return a compact remaining time string like '24 Hours' / '2h 15m'."""
+    try:
+        end_at = int(end_at)
+    except Exception:
+        return ""
+    s = max(0, end_at - now_ts())
+    h = s // 3600
+    m = (s % 3600) // 60
+    if h <= 0 and m <= 0:
+        return "0m"
+    if h > 0 and m == 0:
+        # Match the docs screenshot style
+        return f"{h} Hours" if h != 1 else "1 Hour"
+    if h <= 0:
+        return f"{m}m"
+    return f"{h}h {m}m"
+
+
+async def announce_trending_started(app_: Application, booking: dict, trending_url: str):
+    """Post a 'New token is trending' notification into the trending channel.
+
+    Guarded so we don't spam if user taps Verify multiple times.
+    """
+    try:
+        booking_id = (booking or {}).get("id") or ""
+        if booking_id:
+            if (get_meta(f"announced_{booking_id}") or "") == "1":
+                return
+
+        token = (booking or {}).get("token_input") or ""
+        info = token_card(token, TONAPI_KEY)
+        sym = escape_html((info or {}).get("symbol") or "???")
+
+        chart_url = ((booking or {}).get("chart_link") or "").strip() or ((info or {}).get("pairUrl") or "").strip()
+        tg_url = ((booking or {}).get("telegram_link") or "").strip()
+
+        ends_in = fmt_time_left(int((booking or {}).get("end_at") or 0))
+        if not ends_in:
+            try:
+                ends_in = f"{int((booking or {}).get('hours') or 0)} Hours"
+            except Exception:
+                ends_in = ""
+
+        # Links row (keeps the message compact like the example)
+        links = []
+        if chart_url:
+            links.append(f"<a href='{escape_html(chart_url)}'>Chart</a>")
+        if token:
+            links.append(f"<a href='https://tonviewer.com/jetton/{escape_html(token)}'>Explorer</a>")
+        if trending_url:
+            links.append(f"<a href='{escape_html(trending_url)}'>Trending</a>")
+        if tg_url:
+            links.append(f"<a href='{escape_html(tg_url)}'>Telegram</a>")
+        links_txt = " | ".join(links)
+
+        text = (
+            "<b>TON TRENDING</b>\n"
+            f"✅ <b>New Token is Trending - {sym}</b>\n\n"
+            f"CA: <code>{escape_html(token)}</code>\n"
+            f"Ends in: {escape_html(ends_in)}\n"
+            f"{links_txt}"
+        )
+
+        await app_.bot.send_message(
+            chat_id=TRENDING_CHANNEL_ID,
+            text=text,
+            parse_mode="HTML",
+            disable_web_page_preview=False,
+        )
+
+        if booking_id:
+            set_meta(f"announced_{booking_id}", "1")
+
+    except Exception as e:
+        print("announce_trending_started error:", e)
+
 SLOT_LIMIT = {"TOP3": 3, "TOP10": 10, "ANY": 10}
 
 def slot_is_full(slot_type: str) -> bool:
@@ -739,6 +817,15 @@ async def verify_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await refresh_trending(context.application)
     except Exception as e:
         print("refresh_trending after payment failed:", e)
+
+    # Post a one-time channel notification (like the docs example)
+    try:
+        chan = TRENDING_CHANNEL_USERNAME.replace("@", "").replace(" ", "").strip()
+        trending_url = f"https://t.me/{chan}" if chan else ""
+        b2 = get_booking(booking_id)
+        await announce_trending_started(context.application, b2 or b, trending_url)
+    except Exception as e:
+        print("announce_trending_started failed:", e)
 
     await safe_edit_message(
         q,
